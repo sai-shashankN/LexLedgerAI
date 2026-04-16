@@ -1,141 +1,105 @@
-import os
-import logging
-from datetime import datetime
-from contextlib import asynccontextmanager
-from fastapi import FastAPI, Response
-from fastapi.staticfiles import StaticFiles
-from fastapi.middleware.cors import CORSMiddleware
-from app.api import auth, upload
-from app.rag import routes as rag_routes
-from app.db.mongodb import connect_to_mongo, close_mongo_connection, ensure_indexes
-from app.core.config import get_settings
+from __future__ import annotations
 
-settings = get_settings()
+from pathlib import Path
+from typing import Literal
 
-# Configure simple logging
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s"
-)
-logger = logging.getLogger(__name__)
+from fastapi import FastAPI, HTTPException
+from pydantic import BaseModel, Field
 
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    # Startup actions
-    logger.info("🚀 Starting up Agentic Financial Parser Backend...")
-    await connect_to_mongo()
-    await ensure_indexes()
-    
-    # Initialize Vector DB
-    from app.db.pinecone_client import get_pinecone_client
-    get_pinecone_client()
-    
-    # Initialize Supabase client
-    try:
-        from app.db.supabase_client import get_supabase
-        get_supabase()
-    except Exception as e:
-        logger.warning(f"Supabase init skipped (will retry on first request): {e}")
+from app.local_demo import DemoIndex, build_reasoning_trace, generate_answer
 
-    yield
-    
-    # Shutdown actions
-    logger.info("🛑 Shutting down...")
-    await close_mongo_connection()
+
+ROOT_DIR = Path(__file__).resolve().parents[1]
+DATA_DIR = ROOT_DIR / "data"
+INDEX_PATH = DATA_DIR / "demo_index.json"
+DEFAULT_PDF = DATA_DIR / "raw_pdf" / "RBI Master Direction KYC.pdf"
 
 app = FastAPI(
-    title="Agentic Financial Parser API",
-    description="Backend for querying and analyzing complex Indian financial documents via Agentic RAG",
-    version="1.0.0",
-    lifespan=lifespan
+    title="LexLedgerAI Demo API",
+    description="Local PDF ingest and retrieval-trace demo with provider switching for OpenRouter and Ollama.",
+    version="0.1.0",
 )
+demo_index = DemoIndex(INDEX_PATH)
 
-# CORS configurations for Frontend (including Vite's 5174 port)
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=[
-        settings.FRONTEND_URL, 
-        "http://localhost:5173", 
-        "http://127.0.0.1:5173",
-        "http://localhost:5174",
-        "http://127.0.0.1:5174"
-    ],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
 
-# Required for Authlib (Google OAuth state tracking)
-from starlette.middleware.sessions import SessionMiddleware
-app.add_middleware(SessionMiddleware, secret_key=settings.JWT_SECRET)
+class IngestRequest(BaseModel):
+    pdf_path: str = Field(default=str(DEFAULT_PDF))
 
-# Auth routes at root level (for direct browser navigation: /auth/login, /auth/callback)
-app.include_router(auth.router, tags=["Authentication (root)"])
 
-# All API routes under /api prefix (for frontend axios/fetch calls in production)
-app.include_router(auth.router, prefix="/api", tags=["Authentication"])
-app.include_router(upload.router, prefix="/api", tags=["Upload Security"])
-app.include_router(rag_routes.router, prefix="/api", tags=["RAG & Chat"])
+class AskRequest(BaseModel):
+    question: str
+    provider: Literal["local", "openrouter", "ollama"] = "local"
+    top_k: int = Field(default=3, ge=1, le=5)
 
-# --- Health Check + Supabase Keep-Alive ---
-@app.api_route("/health", methods=["GET", "HEAD"], tags=["System"])
-def health_check():
-    """Health check for deployment monitoring and Supabase keep-alive."""
-    db_status = "unknown"
-    
-    try:
-        from app.db.supabase_client import get_supabase
-        client = get_supabase()
-        if client:
-            # Lightweight query to keep Supabase free tier project active (prevents 7-day pause)
-            # UptimeRobot sends HEAD every 5 mins -> keeps Render + Supabase alive
-            client.table("fp_file_registry").select("file_name").limit(1).execute()
-            db_status = "connected"
-        else:
-            db_status = "client_not_initialized"
-    except Exception as e:
-        logger.warning(f"Supabase keep-alive ping failed: {e}")
-        db_status = "error"
 
-    return {
-        "status": "healthy",
-        "database": db_status,
-        "agent": "Iron Man Suit Active",
-        "timestamp": datetime.now().isoformat()
-    }
-
-# --- Root ---
 @app.get("/")
-async def root():
-    # If running in Docker/Production, serve Frontend
-    frontend_dist = os.path.join(os.path.dirname(__file__), "..", "frontend", "dist")
-    index_path = os.path.join(frontend_dist, "index.html")
-    
-    if os.path.exists(index_path):
-        with open(index_path, "rb") as f:
-            return Response(content=f.read(), media_type="text/html")
-    
-    # Fallback for local backend-only dev
+def root() -> dict[str, object]:
     return {
-        "message": "Agentic Financial Parser API",
-        "docs": "/docs",
-        "health": "/health"
+        "name": "LexLedgerAI Demo API",
+        "status": "ready",
+        "default_pdf": str(DEFAULT_PDF),
+        "documents_indexed": len(demo_index.list_documents()),
+        "routes": {
+            "health": "/health",
+            "ingest": "/api/demo/ingest",
+            "ask": "/api/demo/ask",
+            "documents": "/api/demo/documents",
+        },
     }
 
-# --- Serve Frontend (SPA Catch-All for Production/Docker) ---
-frontend_dist = os.path.join(os.path.dirname(__file__), "..", "frontend", "dist")
-if os.path.exists(frontend_dist):
-    # Mount static assets (JS, CSS, Images)
-    app.mount("/assets", StaticFiles(directory=os.path.join(frontend_dist, "assets")), name="assets")
-    
-    # Mount branding/images if present in public folder copy
-    if os.path.exists(os.path.join(frontend_dist, "branding")):
-        app.mount("/branding", StaticFiles(directory=os.path.join(frontend_dist, "branding")), name="branding")
 
-    # Serve index.html for all other routes (SPA React Router)
-    @app.get("/{full_path:path}")
-    async def serve_frontend(full_path: str):
-        if full_path.startswith("api/") or full_path.startswith("auth/") or full_path.startswith("health") or full_path.startswith("docs") or full_path.startswith("openapi.json"):
-            return Response(status_code=404)
-        with open(os.path.join(frontend_dist, "index.html"), "rb") as f:
-            return Response(content=f.read(), media_type="text/html")
+@app.get("/health")
+def health() -> dict[str, object]:
+    return {"status": "ok", "documents_indexed": len(demo_index.list_documents())}
+
+
+@app.get("/api/demo/documents")
+def list_documents() -> dict[str, object]:
+    return {"documents": demo_index.list_documents()}
+
+
+@app.post("/api/demo/ingest")
+def ingest_pdf(request: IngestRequest) -> dict[str, object]:
+    try:
+        result = demo_index.ingest_pdf(request.pdf_path)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"PDF ingest failed: {exc}") from exc
+    return {
+        "message": "PDF ingested successfully",
+        "index_path": str(INDEX_PATH),
+        **result,
+    }
+
+
+@app.post("/api/demo/ask")
+async def ask_question(request: AskRequest) -> dict[str, object]:
+    retrieval_hits = demo_index.search(request.question, top_k=request.top_k)
+    reasoning_trace = build_reasoning_trace(request.question, retrieval_hits)
+    try:
+        answer_bundle = await generate_answer(
+            question=request.question,
+            retrieval_hits=retrieval_hits,
+            provider=request.provider,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Answer generation failed: {exc}") from exc
+
+    return {
+        "question": request.question,
+        "provider": answer_bundle["provider"],
+        "answer": answer_bundle["answer"],
+        "retrieval_trace": [
+            {
+                "chunk_id": item["chunk_id"],
+                "document_name": item["document_name"],
+                "page": item["page"],
+                "score": item["score"],
+                "matched_terms": item["matched_terms"],
+                "excerpt": item["excerpt"],
+            }
+            for item in retrieval_hits
+        ],
+        "reasoning_trace": reasoning_trace,
+    }
