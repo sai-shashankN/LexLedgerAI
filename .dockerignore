@@ -1,0 +1,14 @@
+.env
+.git
+.gitignore
+frontend/node_modules
+frontend/dist
+reference-repo
+subagents
+Phase Prompts
+__pycache__
+*.py[cod]
+data
+*.db
+*.sqlite
+*.sqlite3
